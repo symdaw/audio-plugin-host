@@ -151,13 +151,21 @@ enum Vst2State {
 
 impl PluginInner for Vst2 {
     fn change_sample_rate(&mut self, rate: SampleRate) {
+        let was_resumed = self.state == Vst2State::Resumed;
         self.suspend();
         self.plugin_instance.set_sample_rate(rate as f32);
+        if was_resumed {
+            self.resume();
+        }
     }
 
     fn change_block_size(&mut self, size: BlockSize) {
+        let was_resumed = self.state == Vst2State::Resumed;
         self.suspend();
         self.plugin_instance.set_block_size(size as i64);
+        if was_resumed {
+            self.resume();
+        }
     }
 
     fn suspend(&mut self) {
@@ -207,7 +215,7 @@ impl PluginInner for Vst2 {
             });
         }
 
-        self.plugin_instance.resume();
+        self.resume();
 
         Ok((w as usize, h as usize))
     }
