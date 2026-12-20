@@ -2,7 +2,7 @@
 // TODO: save extensions and check if get_extension returns null pointers
 // TODO: sort out index/id mismatch
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::zeroed;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap_sys::audio_buffer::*;
 use clap_sys::entry::*;
 use clap_sys::events::*;
+use clap_sys::id::clap_id;
 use clap_sys::ext::{audio_ports::*};
 // use clap_sys::ext::audio_ports_activation::*;
 use clap_sys::ext::audio_ports_config::*;
@@ -61,8 +62,13 @@ struct Clap {
     out_events: EventBuffer,
     active: AtomicBool,
     processing: AtomicBool,
+    /// Set by the main thread when the plugin must be re-activated. The audio thread stops
+    /// processing, then the main thread deactivates/activates and clears it.
+    reconfigure_pending: AtomicBool,
     last_io_config: Option<IOConfigutaion>,
     track_details: Option<Track>,
+    /// (param id, param index) sorted by id, for mapping plugin-issued ids on the audio thread.
+    param_id_to_index: Vec<(clap_id, i32)>,
 }
 
 type EventBuffer = HeaplessVec<ClapEvent, 64>;
@@ -87,6 +93,11 @@ struct HostData {
     plugin_issued_events_producer: HeapProd<PluginIssuedEvent>,
     host: Host,
     plugin: *const clap_plugin,
+    // Pointed to by `clap_host`, so they must live as long as it.
+    _name: CString,
+    _vendor: CString,
+    _url: CString,
+    _version: CString,
 }
 
 unsafe fn get_extension<T>(plugin: *const clap_plugin, extension: &CStr) -> Option<&T> {
@@ -147,11 +158,29 @@ impl Clap {
         let entry_symbol: libloading::Symbol<*const clap_plugin_entry> = lib.get(b"clap_entry")?;
         let entry = *entry_symbol;
 
-        let path_cstr = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        if entry.is_null() {
+            return Err(Box::new(Error {
+                message: "CLAP entry is null".to_string(),
+            }));
+        }
 
-        (*entry).init.unwrap()(path_cstr.as_ptr());
+        let path_cstr = CString::new(path.to_str().unwrap()).unwrap();
+
+        if !(*entry).init.unwrap()(path_cstr.as_ptr()) {
+            return Err(Box::new(Error {
+                message: "CLAP entry init failed".to_string(),
+            }));
+        }
+
         let factory = (*entry).get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr())
             as *const clap_plugin_factory;
+
+        if factory.is_null() {
+            (*entry).deinit.unwrap()();
+            return Err(Box::new(Error {
+                message: "CLAP plugin has no plugin factory".to_string(),
+            }));
+        }
 
         Ok(Clap {
             lib,
@@ -167,8 +196,10 @@ impl Clap {
             out_events: HeaplessVec::new(),
             active: AtomicBool::new(false),
             processing: AtomicBool::new(false),
+            reconfigure_pending: AtomicBool::new(false),
             last_io_config: None,
             track_details: None,
+            param_id_to_index: Vec::new(),
         })
     }
 
@@ -186,12 +217,11 @@ impl Clap {
             }));
         }
 
-        let host_name = std::ffi::CString::new(common.host.name).unwrap();
-        let host_vendor = std::ffi::CString::new(common.host.vendor).unwrap();
-        let host_version = std::ffi::CString::new(common.host.version).unwrap();
-        let host_url = std::ffi::CString::new(common.host.url).unwrap();
-
         let mut host_data = Box::new(HostData {
+            _name: CString::new(common.host.name).unwrap(),
+            _vendor: CString::new(common.host.vendor).unwrap(),
+            _version: CString::new(common.host.version).unwrap(),
+            _url: CString::new(common.host.url).unwrap(),
             plugin_issued_events_producer: common.plugin_issued_events_producer,
             // Assigned below
             plugin: std::ptr::null(),
@@ -201,38 +231,49 @@ impl Clap {
         let clap_host_ = Box::new(clap_host {
             clap_version: CLAP_VERSION,
             host_data: &mut *host_data as *mut _ as *mut c_void,
-            name: host_name.as_ptr(),
-            vendor: host_vendor.as_ptr(),
-            url: host_url.as_ptr(),
-            version: host_version.as_ptr(),
+            name: host_data._name.as_ptr(),
+            vendor: host_data._vendor.as_ptr(),
+            url: host_data._url.as_ptr(),
+            version: host_data._version.as_ptr(),
             get_extension: Some(clap_callback_get_extension),
             request_restart: Some(clap_callback_request_restart),
             request_process: Some(clap_callback_request_process),
             request_callback: Some(clap_callback_request_callback),
         });
 
-        let id_c_str = std::ffi::CString::new(id).unwrap();
+        let id_c_str = CString::new(id).unwrap();
 
         let plugin =
             (*self.factory).create_plugin.unwrap()(self.factory, &*clap_host_, id_c_str.as_ptr());
 
+        if plugin.is_null() {
+            return Err(Box::new(Error {
+                message: format!("Failed to create CLAP plugin with ID: {}", id),
+            }));
+        }
+
+        host_data.plugin = plugin;
+
         if !(*plugin).init.unwrap()(plugin) {
+            (*plugin).destroy.unwrap()(plugin);
             return Err(Box::new(Error {
                 message: format!("Failed to initialize CLAP plugin with ID: {}", id),
             }));
         }
 
         self.host = Some(clap_host_);
-
-        host_data.plugin = plugin;
-
         self.host_data = Some(host_data);
-
         self.plugin = plugin;
 
-        self.activate();
+        // From here on `Drop` destroys the plugin on failure.
+        if !self.activate() {
+            return Err(Box::new(Error {
+                message: format!("Failed to activate CLAP plugin with ID: {}", id),
+            }));
+        }
 
         self.last_io_config = Some(self.get_current_io_configuration());
+        self.rebuild_param_map();
 
         // let io_config = self.get_io_configuration();
 
@@ -281,10 +322,10 @@ impl Clap {
         Ok(descriptors)
     }
 
-    unsafe fn activate(&mut self) {
+    unsafe fn activate(&mut self) -> bool {
         ensure_main_thread("[CLAP] Clap::activate");
-        if self.active.load(Ordering::Relaxed) {
-            eprintln!("Clap::activate while plugin already activated");
+        if self.active.load(Ordering::Acquire) {
+            return true;
         }
 
         let plugin = &*self.plugin;
@@ -292,56 +333,103 @@ impl Clap {
         if !plugin.activate.unwrap()(
             self.plugin,
             self.sample_rate as f64,
-            self.block_size as u32,
-            self.block_size as u32,
+            1,
+            self.block_size.max(1) as u32,
         ) {
-            eprintln!("Failed to reactivate CLAP plugin");
-            return;
+            eprintln!("Failed to activate CLAP plugin");
+            return false;
         }
 
-        self.active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+        true
     }
 
     unsafe fn deactivate(&mut self) {
         ensure_main_thread("[CLAP] Clap::deactivate");
-        if !self.active.load(Ordering::Relaxed) {
-            eprintln!("Clap::deactivate while plugin not activated");
+        if !self.active.load(Ordering::Acquire) {
+            return;
         }
 
         let plugin = &*self.plugin;
 
         plugin.deactivate.unwrap()(self.plugin);
 
-        self.active
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.active.store(false, Ordering::Release);
     }
 
-    unsafe fn start_processing(&mut self) {
-        ensure_non_main_thread("[CLAP] Clap::set_processing");
-        if !self.active.load(Ordering::Relaxed) || self.processing.load(Ordering::Relaxed) {
-            eprintln!("Clap::start_processing while plugin not activated or already processing");
-        }
+    /// {Audio thread}
+    unsafe fn start_processing(&mut self) -> bool {
+        ensure_non_main_thread("[CLAP] Clap::start_processing");
+        debug_assert!(self.active.load(Ordering::Acquire));
 
         let plugin = &*self.plugin;
 
-        plugin.start_processing.unwrap()(self.plugin);
+        if !plugin.start_processing.unwrap()(self.plugin) {
+            return false;
+        }
 
-        self.processing
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.processing.store(true, Ordering::Release);
+        true
     }
 
+    /// {Audio thread}
     unsafe fn stop_processing(&mut self) {
-        ensure_non_main_thread("[CLAP] Clap::set_processing");
-        if !self.active.load(Ordering::Relaxed) || !self.processing.load(Ordering::Relaxed) {
-            eprintln!("Clap::stop_processing while plugin not activated or not processing");
+        ensure_non_main_thread("[CLAP] Clap::stop_processing");
+        if !self.processing.load(Ordering::Acquire) {
+            return;
         }
 
         let plugin = &*self.plugin;
 
         plugin.stop_processing.unwrap()(self.plugin);
 
-        self.processing.store(false, Ordering::Relaxed);
+        self.processing.store(false, Ordering::Release);
+    }
+
+    /// {Main thread} Re-activates with the current sample rate/block size. If the audio thread is
+    /// processing, this is deferred until it has stopped (see `process` and `editor_updates`).
+    unsafe fn request_reconfigure(&mut self) {
+        self.reconfigure_pending.store(true, Ordering::Release);
+        self.try_finish_reconfigure();
+    }
+
+    /// {Main thread}
+    unsafe fn try_finish_reconfigure(&mut self) {
+        if !self.reconfigure_pending.load(Ordering::Acquire)
+            || self.processing.load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        self.deactivate();
+        self.activate();
+        self.reconfigure_pending.store(false, Ordering::Release);
+    }
+
+    fn rebuild_param_map(&mut self) {
+        self.param_id_to_index.clear();
+        unsafe {
+            let Some(params) = get_extension::<clap_plugin_params>(self.plugin, CLAP_EXT_PARAMS)
+            else {
+                return;
+            };
+
+            let count = params.count.unwrap()(self.plugin);
+            for index in 0..count {
+                let mut info: clap_param_info = zeroed();
+                if params.get_info.unwrap()(self.plugin, index, &mut info) {
+                    self.param_id_to_index.push((info.id, index as i32));
+                }
+            }
+        }
+        self.param_id_to_index.sort_unstable_by_key(|(id, _)| *id);
+    }
+
+    fn param_index_for_id(&self, id: clap_id) -> Option<i32> {
+        self.param_id_to_index
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .ok()
+            .map(|i| self.param_id_to_index[i].1)
     }
 
     fn get_current_io_configuration(&self) -> IOConfigutaion {
@@ -562,6 +650,9 @@ pub unsafe extern "C" fn clap_istream_read(
     buffer: *mut c_void,
     size: u64,
 ) -> i64 {
+    if size == 0 || buffer.is_null() {
+        return 0;
+    }
     let our_data = &mut *((*istream).ctx as *mut Vec<u8>);
     let their_data = std::slice::from_raw_parts_mut(buffer as *mut u8, size as usize);
 
@@ -573,7 +664,7 @@ pub unsafe extern "C" fn clap_istream_read(
             their_data[read] = byte;
             read += 1;
         } else {
-            return 0;
+            break;
         }
     }
 
@@ -586,12 +677,15 @@ pub unsafe extern "C" fn clap_ostream_write(
     buffer: *const c_void,
     size: u64,
 ) -> i64 {
+    if size == 0 || buffer.is_null() {
+        return 0;
+    }
     let our_data = &mut *((*ostream).ctx as *mut Vec<u8>);
     let their_data = std::slice::from_raw_parts(buffer as *const u8, size as usize);
 
     our_data.extend_from_slice(their_data);
 
-    0
+    size as i64
 }
 
 #[no_mangle]
@@ -696,13 +790,21 @@ impl Drop for Clap {
     fn drop(&mut self) {
         unsafe {
             if !self.plugin.is_null() {
-                self.stop_processing();
+                if self.processing.load(Ordering::Acquire) {
+                    // The audio thread can no longer reach this instance, so it is safe to stop
+                    // processing from here.
+                    (*self.plugin).stop_processing.unwrap()(self.plugin);
+                    self.processing.store(false, Ordering::Release);
+                }
                 self.deactivate();
+                (*self.plugin).destroy.unwrap()(self.plugin);
+                self.plugin = std::ptr::null();
             }
 
             if !self.entry.is_null() {
                 (*self.entry).deinit.unwrap()();
             }
+            // `lib` is unloaded after this when the fields are dropped.
         }
     }
 }
@@ -716,8 +818,21 @@ impl PluginInner for Clap {
         process_details: &crate::ProcessDetails,
     ) {
         unsafe {
-            if !self.processing.load(Ordering::Relaxed) {
-                self.start_processing();
+            if self.reconfigure_pending.load(Ordering::Acquire) {
+                self.stop_processing();
+            }
+
+            if !self.processing.load(Ordering::Acquire)
+                && (self.reconfigure_pending.load(Ordering::Acquire)
+                    || !self.active.load(Ordering::Acquire)
+                    || !self.start_processing())
+            {
+                for output in outputs.iter_mut() {
+                    for channel in output.data.iter_mut() {
+                        channel.fill(0.);
+                    }
+                }
+                return;
             }
 
             let plugin = *self.plugin;
@@ -789,11 +904,12 @@ impl PluginInner for Clap {
             plugin.process.unwrap()(self.plugin, &self.process);
 
             for out_event in self.out_events.iter() {
-                println!("[CLAP] Event: {}", out_event.header.type_);
-
                 match out_event.header.type_ {
                     CLAP_EVENT_PARAM_VALUE => {
                         let param_value = out_event.param_value;
+                        let Some(index) = self.param_index_for_id(param_value.param_id) else {
+                            continue;
+                        };
 
                         self.host_data
                             .as_mut()
@@ -802,7 +918,7 @@ impl PluginInner for Clap {
                             .try_push(PluginIssuedEvent::Parameter(
                                 crate::parameter::ParameterUpdate {
                                     parameter_id: param_value.param_id as i32,
-                                    parameter_index: param_value.param_id as i32,
+                                    parameter_index: index,
                                     current_value: param_value.value as f32,
                                     initial_value: param_value.value as f32,
                                     end_edit: false,
@@ -885,11 +1001,11 @@ impl PluginInner for Clap {
 
             let mut info: clap_param_info = zeroed();
             if !params.get_info.unwrap()(self.plugin, index as u32, &mut info) {
-                // TODO: error
+                return zeroed();
             }
 
             let mut value: f64 = 0.;
-            if !params.get_value.unwrap()(self.plugin, index as u32, &mut value) {
+            if !params.get_value.unwrap()(self.plugin, info.id, &mut value) {
                 // TODO: error
             }
 
@@ -898,7 +1014,7 @@ impl PluginInner for Clap {
 
             if !params.value_to_text.unwrap()(
                 self.plugin,
-                index as u32,
+                info.id,
                 value,
                 value_string.data_raw() as *mut c_char,
                 VALUE_STRING_CAPACITY as u32,
@@ -907,7 +1023,7 @@ impl PluginInner for Clap {
             }
 
             crate::parameter::Parameter {
-                id: index,
+                id: info.id as i32,
                 name: HeaplessString::from_str(
                     CStr::from_ptr(info.name.as_ptr()).to_str().unwrap(),
                 )
@@ -982,6 +1098,9 @@ impl PluginInner for Clap {
     fn resume(&mut self) {}
 
     fn get_io_configuration(&mut self) -> crate::audio_bus::IOConfigutaion {
+        if is_thread_checking_enabled() && is_main_thread() {
+            self.last_io_config = Some(self.get_current_io_configuration());
+        }
         self.last_io_config.clone().unwrap()
     }
 
@@ -1007,19 +1126,23 @@ impl PluginInner for Clap {
     }
 
     fn change_sample_rate(&mut self, rate: crate::SampleRate) {
-        unsafe {
-            self.sample_rate = rate;
-            self.deactivate();
-            self.activate();
+        if rate == 0 || rate == self.sample_rate {
+            return;
         }
+        self.sample_rate = rate;
+        unsafe { self.request_reconfigure() };
     }
 
     fn change_block_size(&mut self, size: crate::BlockSize) {
-        unsafe {
-            self.block_size = size;
-            self.deactivate();
-            self.activate();
+        if size == 0 || size == self.block_size {
+            return;
         }
+        self.block_size = size;
+        unsafe { self.request_reconfigure() };
+    }
+
+    fn editor_updates(&mut self) {
+        unsafe { self.try_finish_reconfigure() };
     }
 
     fn set_track_details(&mut self, details: &crate::track::Track) {

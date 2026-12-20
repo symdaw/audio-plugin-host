@@ -54,6 +54,12 @@ pub fn load(
         )
     };
 
+    if app.is_null() {
+        return Err(Error {
+            message: format!("Failed to load VST3 plugin {} ({})", path.display(), id),
+        });
+    }
+
     instance.app = app;
 
     let descriptor = unsafe { descriptor(app) }.to_plugin_descriptor(path);
@@ -142,6 +148,19 @@ impl PluginInner for Vst3 {
                 events.as_mut_ptr(),
                 events.len() as i32,
             );
+
+            for i in 0..vst3_wrapper_sys::output_param_change_count(self.app) {
+                let (mut id, mut value) = (0, 0.);
+                if vst3_wrapper_sys::output_param_change(self.app, i, &mut id, &mut value) {
+                    let _ = self.param_updates_for_edit_controller.try_push(ParameterUpdate {
+                        parameter_id: id,
+                        parameter_index: id,
+                        current_value: value,
+                        initial_value: value,
+                        end_edit: true,
+                    });
+                }
+            }
         }
     }
 
@@ -161,7 +180,7 @@ impl PluginInner for Vst3 {
             proc_data_len |= (data[2] as usize) << 8 * 2;
             proc_data_len |= (data[3] as usize) << 8 * 3;
 
-            if data.len() < proc_data_len {
+            if data.len() < proc_data_len + 4 {
                 return Err("Invalid data".to_string());
             }
 
@@ -187,55 +206,41 @@ impl PluginInner for Vst3 {
         // Pack processor and controller data
         // First 4 bytes are processor data length
 
-        unsafe {
+        unsafe fn take_stream(
+            get: unsafe extern "C" fn(*const c_void, *mut i32, *mut *const c_void) -> *const c_void,
+            app: *const c_void,
+        ) -> Vec<u8> {
             let mut len = 0;
             let mut stream = std::ptr::null();
-            let data = vst3_wrapper_sys::get_data(
-                self.app,
-                &mut len as *mut i32,
-                &mut stream as *mut *const c_void,
-            );
-            let processor_data = if !data.is_null() {
-                let data = std::slice::from_raw_parts(data as *const u8, len as usize)
-                    .to_vec()
-                    .clone();
-                vst3_wrapper_sys::free_data_stream(stream);
-                data
+            let data = get(app, &mut len, &mut stream);
+            let copy = if !data.is_null() && len > 0 {
+                std::slice::from_raw_parts(data as *const u8, len as usize).to_vec()
             } else {
                 vec![]
             };
-
-            let mut len = 0;
-            let mut stream = std::ptr::null();
-            let data = vst3_wrapper_sys::get_controller_data(
-                self.app,
-                &mut len as *mut i32,
-                &mut stream as *mut *const c_void,
-            );
-            let controller_data = if !data.is_null() {
-                let data = std::slice::from_raw_parts(data as *const u8, len as usize)
-                    .to_vec()
-                    .clone();
+            if !stream.is_null() {
                 vst3_wrapper_sys::free_data_stream(stream);
-                data
-            } else {
-                vec![]
-            };
-
-            let mut data = vec![];
-
-            let proc_data_len = processor_data.len();
-
-            data.push(((proc_data_len) & 0xFF) as u8);
-            data.push(((proc_data_len >> (8)) & 0xFF) as u8);
-            data.push(((proc_data_len >> (8 * 2)) & 0xFF) as u8);
-            data.push(((proc_data_len >> (8 * 3)) & 0xFF) as u8);
-
-            data.extend(processor_data);
-            data.extend(controller_data);
-
-            Ok(data)
+            }
+            copy
         }
+
+        let (processor_data, controller_data) = unsafe {
+            (
+                take_stream(vst3_wrapper_sys::get_data, self.app),
+                take_stream(vst3_wrapper_sys::get_controller_data, self.app),
+            )
+        };
+
+        if processor_data.is_empty() && controller_data.is_empty() {
+            return Err("The plugin did not provide any state".to_string());
+        }
+
+        let mut data = Vec::with_capacity(4 + processor_data.len() + controller_data.len());
+        data.extend_from_slice(&(processor_data.len() as u32).to_le_bytes());
+        data.extend(processor_data);
+        data.extend(controller_data);
+
+        Ok(data)
     }
 
     fn get_preset_name(&mut self, _id: i32) -> Result<String, String> {
@@ -256,6 +261,13 @@ impl PluginInner for Vst3 {
         window_id_type: WindowIDType,
     ) -> Result<(usize, usize), Error> {
         let dims = unsafe { vst3_wrapper_sys::show_gui(self.app, window_id as *const c_void, window_id_type) };
+
+        if dims.width <= 0 || dims.height <= 0 {
+            unsafe { vst3_wrapper_sys::hide_gui(self.app) };
+            return Err(Error {
+                message: "The VST3 plugin has no editor or it failed to open".to_string(),
+            });
+        }
 
         Ok((dims.width as usize, dims.height as usize))
     }
@@ -354,8 +366,8 @@ pub fn get_descriptor(path: &Path) -> Vec<PluginDescriptor> {
 
 impl Drop for Vst3 {
     fn drop(&mut self) {
-        unsafe {
-            vst3_wrapper_sys::unload(self.app);
+        if !self.app.is_null() {
+            unsafe { vst3_wrapper_sys::unload(self.app) };
         }
     }
 }

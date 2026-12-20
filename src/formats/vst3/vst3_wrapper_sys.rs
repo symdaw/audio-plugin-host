@@ -26,6 +26,10 @@ extern "C" {
         events_len: i32,
     );
     pub(super) fn set_param_in_edit_controller(app: *const c_void, id: i32, value: f32);
+    /// Parameters the plugin changed in the last `process` (its output changes).
+    pub(super) fn output_param_change_count(app: *const c_void) -> i32;
+    /// The last value of output change `index`.
+    pub(super) fn output_param_change(app: *const c_void, index: i32, id: *mut i32, value: *mut f32) -> bool;
     pub(super) fn get_parameter(app: *const c_void, id: i32) -> Parameter;
 
     pub(super) fn get_data(

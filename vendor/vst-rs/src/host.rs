@@ -766,6 +766,10 @@ impl PluginParameters for PluginParametersInstance {
             &mut ptr as *mut *mut u8 as *mut c_void,
             0.0,
         );
+        // Plugins without a chunk may leave the pointer null or return a negative length.
+        if ptr.is_null() || len <= 0 {
+            return Vec::new();
+        }
         let slice = unsafe { slice::from_raw_parts(ptr, len as usize) };
         slice.to_vec()
     }
@@ -780,11 +784,18 @@ impl PluginParameters for PluginParametersInstance {
             &mut ptr as *mut *mut u8 as *mut c_void,
             0.0,
         );
+        // Plugins without a chunk may leave the pointer null or return a negative length.
+        if ptr.is_null() || len <= 0 {
+            return Vec::new();
+        }
         let slice = unsafe { slice::from_raw_parts(ptr, len as usize) };
         slice.to_vec()
     }
 
     fn load_preset_data(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         self.dispatch(
             plugin::OpCode::SetData,
             1,

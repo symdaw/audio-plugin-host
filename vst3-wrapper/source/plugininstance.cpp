@@ -55,53 +55,63 @@ bool PluginInstance::load_plugin_from_class(
 
   if (component->initialize(standard_plugin_context) != kResultOk) {
     std::cout << "Failed to initialize component" << std::endl;
+    return false;
   }
 
   audio_processor = FUnknownPtr<IAudioProcessor>(component);
   if (!audio_processor) {
     std::cout << "Could not get audio processor from VST" << std::endl;
+    component->terminate();
     return false;
   }
 
   auto res = component->queryInterface(Vst::IEditController::iid,
                                       (void **)&edit_controller);
+  controller_is_component = res == Steinberg::kResultOk && edit_controller;
 
-  if (res != Steinberg::kResultOk) {
+  if (!controller_is_component) {
     TUID controllerCID;
     if (component->getControllerClassId(controllerCID) == kResultOk) {
       factory.get()->createInstance(controllerCID, Vst::IEditController::iid,
                                     (void **)&edit_controller);
     }
+
+    if (edit_controller &&
+        edit_controller->initialize(standard_plugin_context) != kResultOk) {
+      std::cout << "Failed to initialize controller" << std::endl;
+      edit_controller = nullptr;
+    }
   }
 
-  if (edit_controller->initialize(standard_plugin_context) != kResultOk) {
-    std::cout << "Failed to initialize controller" << std::endl;
+  if (!edit_controller) {
+    std::cout << "VST3 has no edit controller; loading without parameters or GUI"
+              << std::endl;
   }
 
   // https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/API+Documentation/Index.html#communication-between-the-components
 
-  component_handler =
-      new ComponentHandler(rust_side_vst3_instance_object);
-  edit_controller->setComponentHandler((ComponentHandler *)component_handler);
+  if (edit_controller) {
+    component_handler = new ComponentHandler(rust_side_vst3_instance_object);
+    edit_controller->setComponentHandler((ComponentHandler *)component_handler);
+  }
 
-  Vst::IConnectionPoint *iConnectionPointComponent = nullptr;
-  Vst::IConnectionPoint *iConnectionPointController = nullptr;
+  if (edit_controller) {
+    component->queryInterface(Vst::IConnectionPoint::iid,
+                             (void **)&iConnectionPointComponent);
+    edit_controller->queryInterface(Vst::IConnectionPoint::iid,
+                                    (void **)&iConnectionPointController);
 
-  component->queryInterface(Vst::IConnectionPoint::iid,
-                           (void **)&iConnectionPointComponent);
-  edit_controller->queryInterface(Vst::IConnectionPoint::iid,
-                                  (void **)&iConnectionPointController);
-
-  if (iConnectionPointComponent && iConnectionPointController) {
-    iConnectionPointComponent->connect(iConnectionPointController);
-    iConnectionPointController->connect(iConnectionPointComponent);
-  } else {
-    std::cout << "Failed to get connection points." << std::endl;
+    if (iConnectionPointComponent && iConnectionPointController) {
+      iConnectionPointComponent->connect(iConnectionPointController);
+      iConnectionPointController->connect(iConnectionPointComponent);
+    } else {
+      std::cout << "Failed to get connection points." << std::endl;
+    }
   }
 
   auto stream = ResizableMemoryIBStream();
   // stream.setByteOrder(kLittleEndian);
-  if (component->getState(&stream) == kResultTrue) {
+  if (edit_controller && component->getState(&stream) == kResultTrue) {
     stream.rewind();
     edit_controller->setComponentState(&stream);
   }
@@ -189,7 +199,8 @@ bool PluginInstance::load_plugin_from_class(
 void PluginInstance::look_for_cc_mapping(MidiCC cc) {
   ffi_ensure_main_thread("[VST3] look_for_cc_mapping");
 
-  if (midi_cc_mappings.find(cc.as_key()) != midi_cc_mappings.end())
+  if (!edit_controller ||
+      midi_cc_mappings.find(cc.as_key()) != midi_cc_mappings.end())
     return;
 
   IMidiMapping *midi_map = nullptr;

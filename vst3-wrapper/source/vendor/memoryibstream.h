@@ -76,7 +76,9 @@ inline tresult PLUGIN_API ResizableMemoryIBStream::read (void* buffer, int32 num
 {
 	if (numBytes < 0 || buffer == nullptr)
 		return kInvalidArgument;
-	auto byteCount = std::min<int64> (numBytes, data.size () - cursor);
+	// The cursor can be past the end after a seek.
+	int64 available = cursor < data.size () ? static_cast<int64> (data.size () - cursor) : 0;
+	auto byteCount = std::min<int64> (numBytes, available);
 	if (byteCount > 0)
 	{
 		memcpy (buffer, data.data () + cursor, byteCount);
@@ -123,8 +125,9 @@ inline tresult PLUGIN_API ResizableMemoryIBStream::seek (int64 pos, int32 mode, 
 		case kIBSeekEnd: newCursor = data.size () + pos; break;
 		default: return kInvalidArgument;
 	}
-	// if (newCursor < 0)
-	// 	return kInvalidArgument;
+	// A negative cursor would wrap to a huge size_t and the next write would go out of bounds.
+	if (newCursor < 0)
+		return kInvalidArgument;
 	// if (newCursor >= static_cast<int64> (data.size ()))
 	// 	return kInvalidArgument;
 	if (result)

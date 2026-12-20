@@ -261,6 +261,12 @@ extern void process(const void *app,
 
 extern void set_param_in_edit_controller(const void *app, int32_t id, float value);
 
+/// Parameters the plugin changed in the last `process` (its output changes).
+extern int32_t output_param_change_count(const void *app);
+
+/// The last value of output change `index`.
+extern bool output_param_change(const void *app, int32_t index, int32_t *id, float *value);
+
 extern Parameter get_parameter(const void *app, int32_t id);
 
 extern const void *get_data(const void *app, int32_t *data_len, const void **stream);

@@ -2,6 +2,7 @@
 #include "plugininstance.h"
 #include "plugframe.h"
 
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -176,7 +177,10 @@ const void *load_plugin(const char *s, const char *id,
                         const void *rust_side_vst3_instance_object) {
   PluginInstance *vst = new PluginInstance();
   vst->rust_side_vst3_instance_object = rust_side_vst3_instance_object;
-  vst->init(s, id);
+  if (!vst->init(s, id)) {
+    delete vst;
+    return nullptr;
+  }
 
   auto aud_in = vst->component->getBusCount(kAudio, kInput);
   for (int i = 0; i < aud_in; i++) {
@@ -245,18 +249,23 @@ Dims show_gui(const void *app, const void *window_id,
 
   if (vst->_view->isPlatformTypeSupported(platform) != Steinberg::kResultTrue) {
     std::cerr << "Editor view does not support this platform" << std::endl;
+    vst->_view->setFrame(nullptr);
+    vst->_view = nullptr;
     return {};
   }
 
   if (vst->_view->attached((void *)window_id, platform) !=
       Steinberg::kResultOk) {
     std::cerr << "Failed to attach editor view to view" << std::endl;
+    vst->_view->setFrame(nullptr);
+    vst->_view = nullptr;
     return {};
   }
 
   ViewRect viewRect = {};
   if (vst->_view->getSize(&viewRect) != kResultOk) {
     std::cout << "Failed to get editor view size" << std::endl;
+    hide_gui(app);
     return {};
   }
 
@@ -313,24 +322,42 @@ void vst3_set_sample_rate(const void *app, int32_t rate) {
   vst->process_data.processContext->sampleRate = rate;
 }
 
-const void *get_data(const void *app, int32_t *data_len, const void **stream) {
-  PluginInstance *vst = (PluginInstance *)app;
-
-  ResizableMemoryIBStream *stream_ = new ResizableMemoryIBStream();
-  *stream = stream_;
-
-  if (vst->component->getState(stream_) != kResultOk) {
-    std::cerr << "Failed to get processor state." << std::endl;
+// Hands the stream to Rust, which frees it with `free_data_stream` once the
+// returned data has been copied. Returns null (and frees it) if empty.
+static const void *finish_state_stream(ResizableMemoryIBStream *stream_,
+                                       int32_t *data_len,
+                                       const void **stream) {
+  // The size, not `tell`: the plug-in may have seeked while writing.
+  int64 length = 0;
+  stream_->seek(0, IBStream::kIBSeekEnd, &length);
+  if (length <= 0 || length > INT32_MAX) {
+    stream_->release();
     return nullptr;
   }
 
-  Steinberg::int64 length = 0;
-  stream_->tell(&length);
-  *data_len = (int)length;
-
-  stream_->rewind();
-
+  *data_len = (int32_t)length;
+  *stream = stream_;
   return stream_->getData();
+}
+
+const void *get_data(const void *app, int32_t *data_len, const void **stream) {
+  ffi_ensure_main_thread("[VST3] get_data");
+
+  PluginInstance *vst = (PluginInstance *)app;
+  *data_len = 0;
+  *stream = nullptr;
+
+  ResizableMemoryIBStream *stream_ = new ResizableMemoryIBStream();
+
+  // [UI-thread & (Initialized | Connected | Setup Done | Activated |
+  // Processing)]
+  if (vst->component->getState(stream_) != kResultOk) {
+    std::cerr << "Failed to get processor state." << std::endl;
+    stream_->release();
+    return nullptr;
+  }
+
+  return finish_state_stream(stream_, data_len, stream);
 }
 
 const void *get_controller_data(const void *app, int32_t *data_len,
@@ -338,28 +365,28 @@ const void *get_controller_data(const void *app, int32_t *data_len,
   ffi_ensure_main_thread("[VST3] get_controller_data");
 
   PluginInstance *vst = (PluginInstance *)app;
+  *data_len = 0;
+  *stream = nullptr;
+
+  if (!vst->edit_controller)
+    return nullptr;
 
   ResizableMemoryIBStream *stream_ = new ResizableMemoryIBStream();
-  *stream = stream_;
 
   // [UI-thread & Connected]
   if (vst->edit_controller->getState(stream_) != kResultOk) {
     std::cerr << "Failed to get controller state." << std::endl;
+    stream_->release();
     return nullptr;
   }
 
-  Steinberg::int64 length = 0;
-  stream_->tell(&length);
-  *data_len = (int)length;
-
-  stream_->rewind();
-
-  return stream_->getData();
+  return finish_state_stream(stream_, data_len, stream);
 }
 
 void free_data_stream(const void *stream) {
-  ResizableMemoryIBStream *stream_ = (ResizableMemoryIBStream *)stream;
-  delete stream_;
+  // Ref-counted: the plug-in may still hold a reference.
+  if (stream)
+    ((ResizableMemoryIBStream *)stream)->release();
 }
 
 void set_data(const void *app, const void *data, int32_t data_len) {
@@ -393,7 +420,8 @@ void set_data(const void *app, const void *data, int32_t data_len) {
   stream.rewind();
 
   // [UI-thread & Connected]
-  if (vst->edit_controller->setComponentState(&stream) != kResultOk) {
+  if (vst->edit_controller &&
+      vst->edit_controller->setComponentState(&stream) != kResultOk) {
     std::cerr << "Failed to set processor state in controller" << std::endl;
   }
 }
@@ -401,12 +429,12 @@ void set_data(const void *app, const void *data, int32_t data_len) {
 void set_controller_data(const void *app, const void *data, int32_t data_len) {
   ffi_ensure_main_thread("[VST3] set_controller_data");
 
-  if (data_len == 0)
-    return;
-
   // https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/API+Documentation/Index.html#persistence
 
   PluginInstance *vst = (PluginInstance *)app;
+
+  if (data_len == 0 || !vst->edit_controller)
+    return;
 
   ResizableMemoryIBStream stream(data_len);
   stream.rewind();
@@ -510,6 +538,12 @@ void process(const void *app, const ProcessDetails *data, float ***input,
   if (!vst->process_data.inputParameterChanges) {
     vst->process_data.inputParameterChanges = new ParameterChanges(400);
   }
+  // Values the plugin reports back (meters and the like), read after `process`.
+  if (!vst->process_data.outputParameterChanges) {
+    vst->process_data.outputParameterChanges = new ParameterChanges(400);
+  }
+  static_cast<ParameterChanges *>(vst->process_data.outputParameterChanges)
+      ->clearQueue();
 
   if (vst->_io_config.event_inputs_count > 0) {
     eventList = vst->eventList(Steinberg::Vst::kInput, midi_bus);
@@ -669,6 +703,9 @@ void set_track_details(const void *app, const Track *details) {
 
   PluginInstance *vst = (PluginInstance *)app;
 
+  if (!vst->edit_controller)
+    return;
+
   IInfoListener *track_info_listener = nullptr;
   vst->edit_controller->queryInterface(IInfoListener::iid,
                                        (void **)&track_info_listener);
@@ -699,11 +736,37 @@ void set_track_details(const void *app, const Track *details) {
   track_info_listener->setChannelContextInfos(list);
 }
 
+int32_t output_param_change_count(const void *app) {
+  PluginInstance *vst = (PluginInstance *)app;
+  auto changes = vst->process_data.outputParameterChanges;
+  return changes ? changes->getParameterCount() : 0;
+}
+
+bool output_param_change(const void *app, int32_t index, int32_t *id,
+                         float *value) {
+  PluginInstance *vst = (PluginInstance *)app;
+  auto changes = vst->process_data.outputParameterChanges;
+  if (!changes)
+    return false;
+  auto queue = changes->getParameterData(index);
+  if (!queue || queue->getPointCount() <= 0)
+    return false;
+  int32 offset = 0;
+  ParamValue normalised = 0;
+  if (queue->getPoint(queue->getPointCount() - 1, offset, normalised) !=
+      kResultOk)
+    return false;
+  *id = (int32_t)queue->getParameterId();
+  *value = (float)normalised;
+  return true;
+}
+
 void set_param_in_edit_controller(const void *app, int32_t id, float value) {
   PluginInstance *vst = (PluginInstance *)app;
 
   // Takes param id
-  if (vst->edit_controller->setParamNormalized(id, value) != kResultOk) {
+  if (vst->edit_controller &&
+      vst->edit_controller->setParamNormalized(id, value) != kResultOk) {
     std::cout << "Failed to set parameter normalized" << std::endl;
   }
 }
@@ -716,6 +779,9 @@ Parameter get_parameter(const void *app, int32_t index) {
   ffi_ensure_main_thread("[VST3] get_parameter");
 
   PluginInstance *vst = (PluginInstance *)app;
+
+  if (!vst->edit_controller)
+    return {};
 
   ParameterInfo param_info = {};
   // Takes index
@@ -769,6 +835,8 @@ Parameter get_parameter(const void *app, int32_t index) {
 }
 
 IOConfigutaion io_config(const void *app) {
+  ffi_ensure_main_thread("[VST3] io_config");
+
   PluginInstance *vst = (PluginInstance *)app;
 
   return vst->get_io_config();
@@ -778,6 +846,9 @@ uintptr_t parameter_count(const void *app) {
   ffi_ensure_main_thread("[VST3] parameter_count");
 
   auto vst = (PluginInstance *)app;
+
+  if (!vst->edit_controller)
+    return 0;
 
   // [UI-thread & Connected]
   return vst->edit_controller->getParameterCount();
@@ -794,11 +865,21 @@ void unload(const void *app) {
   if (vst->iConnectionPointComponent && vst->iConnectionPointController) {
     vst->iConnectionPointComponent->disconnect(vst->iConnectionPointController);
     vst->iConnectionPointController->disconnect(vst->iConnectionPointComponent);
-  } else {
-    std::cout << "Failed to get connection points." << std::endl;
   }
 
-  vst->edit_controller->terminate();
+  // Taken by queryInterface in load_plugin_from_class.
+  if (vst->iConnectionPointComponent) {
+    vst->iConnectionPointComponent->release();
+    vst->iConnectionPointComponent = nullptr;
+  }
+  if (vst->iConnectionPointController) {
+    vst->iConnectionPointController->release();
+    vst->iConnectionPointController = nullptr;
+  }
+
+  if (vst->edit_controller && !vst->controller_is_component) {
+    vst->edit_controller->terminate();
+  }
 
   vst->component->terminate();
 

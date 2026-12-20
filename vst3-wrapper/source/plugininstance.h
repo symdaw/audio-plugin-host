@@ -48,6 +48,8 @@ public:
   Steinberg::IPtr<Steinberg::Vst::IComponent> component = nullptr;
   Steinberg::IPtr<Steinberg::Vst::IAudioProcessor> audio_processor = nullptr;
   Steinberg::IPtr<Steinberg::Vst::IEditController> edit_controller = nullptr;
+  // Single-component plugin: edit_controller is the component, already initialised.
+  bool controller_is_component = false;
 
   ComponentHandler *component_handler = nullptr;
 
