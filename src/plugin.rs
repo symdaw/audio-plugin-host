@@ -132,7 +132,9 @@ impl PluginInstance {
                 self.sample_rate = process_details.sample_rate;
                 self.inner.change_sample_rate(process_details.sample_rate);
             }
-            if self.block_size != process_details.block_size {
+            // VST2's block size is a maximum, and changing it means a suspend/resume, so only
+            // grow it: the device's callback size can vary from block to block.
+            if self.block_size < process_details.block_size {
                 self.block_size = process_details.block_size;
                 self.inner.change_block_size(process_details.block_size);
             }
@@ -189,7 +191,13 @@ impl PluginInstance {
         self.latency.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// {UI thread}
+    /// {Any thread} The IO configuration as of loading or the last `IOChanged` event handled by
+    /// `get_events`. Doesn't call into the plugin, so it's safe on the audio thread.
+    pub fn io_configuration(&self) -> &IOConfigutaion {
+        &self.io_configuration
+    }
+
+    /// {UI thread} Queries the plugin and refreshes the cached configuration.
     pub fn get_io_configuration(&mut self) -> IOConfigutaion {
         let io = self.inner.get_io_configuration();
         self.io_configuration = io.clone();
